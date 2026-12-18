@@ -14,8 +14,8 @@ using System.Windows.Forms;
 [assembly: AssemblyDescription("Capture a Windows drive (OS + Apps), compress to ESD, and build a bootable BIOS/UEFI ISO.")]
 [assembly: AssemblyCompany("Priexo")]
 [assembly: AssemblyProduct("Priexo Custom WinISOBuilder")]
-[assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("1.0.0.0")]
+[assembly: AssemblyVersion("1.0.1.0")]
+[assembly: AssemblyFileVersion("1.0.1.0")]
 
 namespace PriexoCustomWinISOBuilder
 {
@@ -860,6 +860,36 @@ namespace PriexoCustomWinISOBuilder
             worker.Start();
         }
 
+        private static string QuoteDirArg(string path)
+        {
+            string trimmed = (path ?? string.Empty).Trim();
+            if (trimmed.Length == 2 && trimmed[1] == ':')
+            {
+                return "\"" + trimmed + "\\.\"";
+            }
+            if (trimmed.Length == 3 && trimmed[1] == ':' && trimmed[2] == '\\')
+            {
+                return "\"" + trimmed + ".\"";
+            }
+            return "\"" + trimmed.TrimEnd('\\') + "\"";
+        }
+
+        private static string FormatDismFlag(string flagName, string value)
+        {
+            string v = (value ?? string.Empty).Trim();
+            bool isDriveRoot = (v.Length == 3 && v[1] == ':' && v[2] == '\\');
+            if (!isDriveRoot)
+            {
+                v = v.TrimEnd('\\');
+            }
+            string combined = flagName + ":" + v;
+            if (combined.IndexOf(' ') >= 0)
+            {
+                return "\"" + combined + "\"";
+            }
+            return combined;
+        }
+
         private static string EnsureTrailingBackslashIfDriveRoot(string path)
         {
             string trimmed = path.Trim();
@@ -948,8 +978,11 @@ namespace PriexoCustomWinISOBuilder
                 AppendLog(string.Format("[2/4] Fast capturing {0} -> {1} (/Compress:fast)...", sourcePath, wimPath));
 
                 string dismCaptureArgs = string.Format(
-                    "/Capture-Image \"/ImageFile:{0}\" \"/CaptureDir:{1}\" \"/Name:{2}\" \"/Description:{2}\" /Compress:fast /CheckIntegrity",
-                    wimPath, sourcePath, imageName);
+                    "/Capture-Image {0} {1} {2} {3} /Compress:fast /CheckIntegrity",
+                    FormatDismFlag("/ImageFile", wimPath),
+                    FormatDismFlag("/CaptureDir", sourcePath),
+                    FormatDismFlag("/Name", imageName),
+                    FormatDismFlag("/Description", imageName));
 
                 int captureCode = RunProcessStreaming("dism.exe", dismCaptureArgs, true, "Step 2/4: Capturing image");
                 ThrowIfCancelled();
@@ -966,8 +999,9 @@ namespace PriexoCustomWinISOBuilder
                 AppendLog(string.Format("[3/4] Compressing WIM to ESD ({0}) with /Compress:recovery...", esdPath));
 
                 string dismExportArgs = string.Format(
-                    "/Export-Image \"/SourceImageFile:{0}\" /SourceIndex:1 \"/DestinationImageFile:{1}\" /Compress:recovery /CheckIntegrity",
-                    wimPath, esdPath);
+                    "/Export-Image {0} /SourceIndex:1 {1} /Compress:recovery /CheckIntegrity",
+                    FormatDismFlag("/SourceImageFile", wimPath),
+                    FormatDismFlag("/DestinationImageFile", esdPath));
 
                 int exportCode = RunProcessStreaming("dism.exe", dismExportArgs, true, "Step 3/4: Exporting to ESD");
                 ThrowIfCancelled();
@@ -995,8 +1029,8 @@ namespace PriexoCustomWinISOBuilder
                 AppendLog("[4/4] Building bootable ISO: " + outputIso);
 
                 string oscdimgArgs = string.Format(
-                    "-m -o -u2 -udfver102 \"-bootdata:2#p0,e,b{0}#pEF,e,b{1}\" \"{2}\" \"{3}\"",
-                    etfsBoot, efiSys, workDir, outputIso);
+                    "-m -o -u2 -udfver102 \"-bootdata:2#p0,e,b{0}#pEF,e,b{1}\" {2} \"{3}\"",
+                    etfsBoot, efiSys, QuoteDirArg(workDir), outputIso);
 
                 int isoCode = RunProcessStreaming(_oscdimgPath, oscdimgArgs, true, "Step 4/4: Creating ISO");
                 ThrowIfCancelled();
@@ -1083,7 +1117,7 @@ namespace PriexoCustomWinISOBuilder
 
             try
             {
-                string roboArgs = string.Format("\"{0}\" \"{1}\" /E /R:1 /W:1 /XF install.wim install.esd /NFL /NDL /NP", isoRoot, workDir);
+                string roboArgs = string.Format("{0} {1} /E /R:1 /W:1 /XF install.wim install.esd /NFL /NDL /NP", QuoteDirArg(isoRoot), QuoteDirArg(workDir));
                 int roboCode = RunProcessStreaming("robocopy.exe", roboArgs, false);
                 if (roboCode >= 8)
                 {
