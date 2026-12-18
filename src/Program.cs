@@ -14,8 +14,8 @@ using System.Windows.Forms;
 [assembly: AssemblyDescription("Capture a Windows drive (OS + Apps), compress to ESD, and build a bootable BIOS/UEFI ISO.")]
 [assembly: AssemblyCompany("Priexo")]
 [assembly: AssemblyProduct("Priexo Custom WinISOBuilder")]
-[assembly: AssemblyVersion("1.0.1.0")]
-[assembly: AssemblyFileVersion("1.0.1.0")]
+[assembly: AssemblyVersion("1.0.2.0")]
+[assembly: AssemblyFileVersion("1.0.2.0")]
 
 namespace PriexoCustomWinISOBuilder
 {
@@ -23,9 +23,16 @@ namespace PriexoCustomWinISOBuilder
     {
         public const uint ES_CONTINUOUS = 0x80000000;
         public const uint ES_SYSTEM_REQUIRED = 0x00000001;
+        public const uint DDD_RAW_TARGET_PATH = 0x00000001;
+        public const uint DDD_REMOVE_DEFINITION = 0x00000002;
+        public const uint DDD_EXACT_MATCH_ON_REMOVE = 0x00000004;
 
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern uint SetThreadExecutionState(uint esFlags);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool DefineDosDevice(uint dwFlags, string lpDeviceName, string lpTargetPath);
     }
 
     internal sealed class DriveOption
@@ -975,16 +982,7 @@ namespace PriexoCustomWinISOBuilder
                 }
 
                 SetStatus("Step 2/4: Capturing Windows image (0%)...", false, 0);
-                AppendLog(string.Format("[2/4] Fast capturing {0} -> {1} (/Compress:fast)...", sourcePath, wimPath));
-
-                string dismCaptureArgs = string.Format(
-                    "/Capture-Image {0} {1} {2} {3} /Compress:fast /CheckIntegrity",
-                    FormatDismFlag("/ImageFile", wimPath),
-                    FormatDismFlag("/CaptureDir", sourcePath),
-                    FormatDismFlag("/Name", imageName),
-                    FormatDismFlag("/Description", imageName));
-
-                int captureCode = RunProcessStreaming("dism.exe", dismCaptureArgs, true, "Step 2/4: Capturing image");
+                int captureCode = CaptureDriveWithOptionalVss(sourcePath, wimPath, workDir, outputIso, imageName);
                 ThrowIfCancelled();
                 if (captureCode != 0)
                 {
@@ -1096,6 +1094,245 @@ namespace PriexoCustomWinISOBuilder
                     UpdateReuseAvailability();
                 }));
             }
+        }
+
+        private int CaptureDriveWithOptionalVss(string sourcePath, string wimPath, string workDir, string outputIso, string imageName)
+        {
+            if (IsLiveSystemDrive(sourcePath))
+            {
+                AppendLog("[2/4] Live running Windows drive detected (" + sourcePath + "). Using VSS snapshot to avoid file-in-use errors...");
+                return CaptureViaVssSnapshot(sourcePath, wimPath, workDir, outputIso, imageName);
+            }
+
+            AppendLog(string.Format("[2/4] Fast capturing {0} -> {1} (/Compress:fast)...", sourcePath, wimPath));
+            int captureCode = RunDismCapture(sourcePath, wimPath, imageName, null);
+            ThrowIfCancelled();
+
+            if (captureCode == 32 && IsDriveRoot(sourcePath))
+            {
+                AppendLog("[!] Error 32 (file in use by another process). Retrying via Volume Shadow Copy (VSS)...");
+                SafeDeleteFile(wimPath);
+                return CaptureViaVssSnapshot(sourcePath, wimPath, workDir, outputIso, imageName);
+            }
+
+            return captureCode;
+        }
+
+        private int RunDismCapture(string captureDir, string wimPath, string imageName, string configFile)
+        {
+            StringBuilder args = new StringBuilder();
+            args.Append("/Capture-Image ");
+            args.Append(FormatDismFlag("/ImageFile", wimPath)).Append(' ');
+            args.Append(FormatDismFlag("/CaptureDir", captureDir)).Append(' ');
+            args.Append(FormatDismFlag("/Name", imageName)).Append(' ');
+            args.Append(FormatDismFlag("/Description", imageName)).Append(' ');
+            if (!string.IsNullOrEmpty(configFile))
+            {
+                args.Append(FormatDismFlag("/ConfigFile", configFile)).Append(' ');
+            }
+            args.Append("/Compress:fast /CheckIntegrity");
+            return RunProcessStreaming("dism.exe", args.ToString(), true, "Step 2/4: Capturing image");
+        }
+
+        private int CaptureViaVssSnapshot(string sourceDriveRoot, string wimPath, string workDir, string outputIso, string imageName)
+        {
+            string shadowId = null;
+            string mappedDrive = null;
+            string rawNtDevice = null;
+            string vssSymlinkDir = null;
+            string wimConfigPath = Path.Combine(Path.GetTempPath(), "priexo_wimscript_" + Guid.NewGuid().ToString("N") + ".ini");
+
+            try
+            {
+                AppendLog("Creating Volume Shadow Copy for " + sourceDriveRoot + " ...");
+                string escapedVol = sourceDriveRoot.Replace("'", "''");
+                string createCmd = string.Format(
+                    "$r = Invoke-CimMethod -ClassName Win32_ShadowCopy -MethodName Create -Arguments @{{ Volume = '{0}'; Context = 'ClientAccessible' }}; " +
+                    "if ($r.ReturnValue -ne 0) {{ throw ('Win32_ShadowCopy.Create failed with code ' + $r.ReturnValue) }}; " +
+                    "$s = Get-CimInstance Win32_ShadowCopy -Filter \"ID='$($r.ShadowID)'\"; " +
+                    "Write-Output ($r.ShadowID + '|' + $s.DeviceObject)",
+                    escapedVol);
+
+                string vssOut = RunPowerShellCapture(createCmd).Trim();
+                string[] parts = vssOut.Split(new char[] { '|' }, StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length < 2)
+                {
+                    throw new Exception("Failed to create VSS snapshot for " + sourceDriveRoot + ". Output: " + vssOut);
+                }
+
+                shadowId = parts[0].Trim();
+                string deviceObject = parts[1].Trim().TrimEnd('\\');
+                AppendLog("VSS snapshot created: " + shadowId + " (" + deviceObject + ")");
+
+                // Strip \\?\GLOBALROOT prefix for DefineDosDevice(DDD_RAW_TARGET_PATH)
+                string captureTargetDir = null;
+                string ntPath = deviceObject;
+                if (ntPath.StartsWith(@"\\?\GLOBALROOT", StringComparison.OrdinalIgnoreCase))
+                {
+                    ntPath = ntPath.Substring(@"\\?\GLOBALROOT".Length);
+                }
+
+                string freeDrive = FindFreeDriveLetter();
+                if (!string.IsNullOrEmpty(freeDrive))
+                {
+                    string devName = freeDrive + ":";
+                    if (NativeMethods.DefineDosDevice(NativeMethods.DDD_RAW_TARGET_PATH, devName, ntPath) && Directory.Exists(devName + "\\"))
+                    {
+                        mappedDrive = devName;
+                        rawNtDevice = ntPath;
+                        captureTargetDir = devName + "\\";
+                        AppendLog("Mounted VSS snapshot as temporary drive " + captureTargetDir);
+                    }
+                    else
+                    {
+                        NativeMethods.DefineDosDevice(
+                            NativeMethods.DDD_REMOVE_DEFINITION | NativeMethods.DDD_RAW_TARGET_PATH | NativeMethods.DDD_EXACT_MATCH_ON_REMOVE,
+                            devName,
+                            ntPath);
+                    }
+                }
+
+                // Fallback to mklink /d if DefineDosDevice did not expose a readable drive letter
+                if (string.IsNullOrEmpty(captureTargetDir))
+                {
+                    string parentDir = Path.GetDirectoryName(workDir.TrimEnd('\\'));
+                    if (string.IsNullOrEmpty(parentDir)) parentDir = Path.GetTempPath();
+                    vssSymlinkDir = Path.Combine(parentDir, "WinISO_VssMount_" + Process.GetCurrentProcess().Id);
+                    if (Directory.Exists(vssSymlinkDir))
+                    {
+                        Directory.Delete(vssSymlinkDir, false);
+                    }
+                    string mkArgs = string.Format("/c mklink /d \"{0}\" \"{1}\\\"", vssSymlinkDir, deviceObject);
+                    int mkCode = RunProcessStreaming("cmd.exe", mkArgs, false);
+                    if (mkCode != 0 || !Directory.Exists(vssSymlinkDir))
+                    {
+                        throw new Exception("Failed to mount VSS snapshot via drive letter or mklink.");
+                    }
+                    captureTargetDir = vssSymlinkDir + "\\";
+                    AppendLog("Mounted VSS snapshot via directory link " + captureTargetDir);
+                }
+
+                WriteWimScriptExclusions(wimConfigPath, sourceDriveRoot, workDir, outputIso, vssSymlinkDir);
+                AppendLog(string.Format("[2/4] Fast capturing VSS snapshot {0} -> {1} (/Compress:fast)...", captureTargetDir, wimPath));
+                return RunDismCapture(captureTargetDir, wimPath, imageName, wimConfigPath);
+            }
+            finally
+            {
+                SafeDeleteFile(wimConfigPath);
+
+                if (!string.IsNullOrEmpty(mappedDrive) && !string.IsNullOrEmpty(rawNtDevice))
+                {
+                    AppendLog("Unmounting temporary VSS drive " + mappedDrive + " ...");
+                    NativeMethods.DefineDosDevice(
+                        NativeMethods.DDD_REMOVE_DEFINITION | NativeMethods.DDD_RAW_TARGET_PATH | NativeMethods.DDD_EXACT_MATCH_ON_REMOVE,
+                        mappedDrive,
+                        rawNtDevice);
+                }
+
+                if (!string.IsNullOrEmpty(vssSymlinkDir) && Directory.Exists(vssSymlinkDir))
+                {
+                    try
+                    {
+                        Directory.Delete(vssSymlinkDir, false);
+                    }
+                    catch
+                    {
+                    }
+                }
+
+                if (!string.IsNullOrEmpty(shadowId))
+                {
+                    AppendLog("Deleting temporary VSS snapshot " + shadowId + " ...");
+                    string escapedId = shadowId.Replace("'", "''");
+                    RunPowerShellCapture(string.Format("Get-CimInstance Win32_ShadowCopy -Filter \"ID='{0}'\" | Remove-CimInstance -ErrorAction SilentlyContinue", escapedId));
+                }
+            }
+        }
+
+        private static string FindFreeDriveLetter()
+        {
+            HashSet<char> used = new HashSet<char>();
+            foreach (DriveInfo d in DriveInfo.GetDrives())
+            {
+                if (!string.IsNullOrEmpty(d.Name))
+                {
+                    used.Add(char.ToUpperInvariant(d.Name[0]));
+                }
+            }
+            for (char c = 'Z'; c >= 'F'; c--)
+            {
+                if (!used.Contains(c))
+                {
+                    return c.ToString();
+                }
+            }
+            return null;
+        }
+
+        private static void WriteWimScriptExclusions(string configPath, string sourceRoot, string workDir, string outputIso, string vssSymlinkDir)
+        {
+            List<string> lines = new List<string>
+            {
+                "[ExclusionList]",
+                @"\$ntfs.log",
+                @"\hiberfil.sys",
+                @"\pagefile.sys",
+                @"\swapfile.sys",
+                @"\System Volume Information",
+                @"\$Recycle.Bin",
+                @"\RECYCLER",
+                @"\Windows\CSC",
+                @"\DumpStack.log.tmp",
+                @"\$WINDOWS.~BT",
+                @"\$Windows.~WS"
+            };
+
+            AddRelativeExclusionIfInsideSource(lines, sourceRoot, workDir);
+            AddRelativeExclusionIfInsideSource(lines, sourceRoot, outputIso);
+            AddRelativeExclusionIfInsideSource(lines, sourceRoot, vssSymlinkDir);
+
+            lines.Add(string.Empty);
+            lines.Add("[CompressionExclusionList]");
+            lines.Add("*.mp3");
+            lines.Add("*.zip");
+            lines.Add("*.cab");
+            lines.Add(@"\WINDOWS\inf\*.pnf");
+
+            File.WriteAllLines(configPath, lines.ToArray(), new UTF8Encoding(false));
+        }
+
+        private static void AddRelativeExclusionIfInsideSource(List<string> lines, string sourceRoot, string targetPath)
+        {
+            if (string.IsNullOrEmpty(targetPath)) return;
+            try
+            {
+                string fullSrc = Path.GetFullPath(sourceRoot).TrimEnd('\\') + "\\";
+                string fullTgt = Path.GetFullPath(targetPath).TrimEnd('\\');
+                if (fullTgt.StartsWith(fullSrc, StringComparison.OrdinalIgnoreCase))
+                {
+                    string rel = "\\" + fullTgt.Substring(fullSrc.Length);
+                    if (!lines.Contains(rel))
+                    {
+                        lines.Add(rel);
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private static bool IsDriveRoot(string path)
+        {
+            string t = (path ?? string.Empty).Trim();
+            return t.Length == 3 && t[1] == ':' && t[2] == '\\';
+        }
+
+        private static bool IsLiveSystemDrive(string path)
+        {
+            if (!IsDriveRoot(path)) return false;
+            string sysRoot = Path.GetPathRoot(Environment.SystemDirectory);
+            return string.Equals(path.Trim(), sysRoot, StringComparison.OrdinalIgnoreCase);
         }
 
         private void CopyBaseIsoFiles(string baseIso, string workDir)

@@ -16,7 +16,7 @@ A lightweight, self-contained Windows desktop utility to capture a customized Wi
 
 ## Key Features
 
-- **One-Click Drive Capture (OS + Apps):** Select any attached Windows drive or folder (`Refresh` detects newly plugged USB/SATA drives) and package your entire OS, installed software, and configurations into a bootable Setup ISO.
+- **One-Click Drive Capture (OS + Apps, Live or Offline):** Select any attached Windows drive — including your currently running `C:\` OS drive (automatically uses **Volume Shadow Copy / VSS** snapshots to bypass locked files and Error 32) or an offline drive like `E:\` (`Refresh` detects newly plugged USB/SATA drives).
 - **Optimized Two-Stage Compression (Fast + Smallest ISO):**
   - **Fast WIM Capture (`/Compress:fast`)** quickly captures the source drive without wasting CPU cycles on double-heavy compression.
   - **Ultra ESD Export (`/Compress:recovery`)** immediately compresses the captured image into `sources\install.esd` for the smallest possible ISO size, then removes the intermediate `install.wim`.
