@@ -14,8 +14,8 @@ using System.Windows.Forms;
 [assembly: AssemblyDescription("Capture a Windows drive (OS + Apps), compress to ESD, and build a bootable BIOS/UEFI ISO.")]
 [assembly: AssemblyCompany("Priexo")]
 [assembly: AssemblyProduct("Priexo Custom WinISOBuilder")]
-[assembly: AssemblyVersion("1.0.2.0")]
-[assembly: AssemblyFileVersion("1.0.2.0")]
+[assembly: AssemblyVersion("1.0.3.0")]
+[assembly: AssemblyFileVersion("1.0.3.0")]
 
 namespace PriexoCustomWinISOBuilder
 {
@@ -969,8 +969,7 @@ namespace PriexoCustomWinISOBuilder
                     if (Directory.Exists(workDir))
                     {
                         AppendLog("Cleaning previous Work Folder...");
-                        ClearReadOnlyRecursive(workDir);
-                        Directory.Delete(workDir, true);
+                        SafeDeleteDirectory(workDir);
                     }
                     Directory.CreateDirectory(workDir);
 
@@ -1045,9 +1044,15 @@ namespace PriexoCustomWinISOBuilder
                 if (deleteWork)
                 {
                     AppendLog("Cleaning up Temp Work Folder: " + workDir);
-                    ClearReadOnlyRecursive(workDir);
-                    Directory.Delete(workDir, true);
-                    AppendLog("Temp Work Folder deleted.");
+                    try
+                    {
+                        SafeDeleteDirectory(workDir);
+                        AppendLog("Temp Work Folder deleted.");
+                    }
+                    catch (Exception cleanEx)
+                    {
+                        AppendLog("[WARNING] ISO succeeded, but could not fully delete Temp Work Folder: " + cleanEx.Message);
+                    }
                 }
 
                 if (autoShutdown)
@@ -1526,22 +1531,55 @@ namespace PriexoCustomWinISOBuilder
             }
         }
 
+        private void SafeDeleteDirectory(string dirPath)
+        {
+            if (!Directory.Exists(dirPath)) return;
+            ClearReadOnlyRecursive(dirPath);
+            try
+            {
+                Directory.Delete(dirPath, true);
+            }
+            catch
+            {
+                // Fallback for stubborn Windows attributes/locks copied from ISO
+                RunProcessStreaming("cmd.exe", string.Format("/c attrib -R -S -H {0} /S /D & rd /s /q {1}", QuoteDirArg(Path.Combine(dirPath, "*")), QuoteDirArg(dirPath)), false);
+                if (Directory.Exists(dirPath))
+                {
+                    Directory.Delete(dirPath, true);
+                }
+            }
+        }
+
         private static void ClearReadOnlyRecursive(string dirPath)
         {
             if (!Directory.Exists(dirPath)) return;
-            foreach (string file in Directory.GetFiles(dirPath, "*", SearchOption.AllDirectories))
+            FileAttributes mask = FileAttributes.ReadOnly | FileAttributes.Hidden | FileAttributes.System;
+
+            foreach (string entry in Directory.GetFileSystemEntries(dirPath, "*", SearchOption.AllDirectories))
             {
                 try
                 {
-                    FileAttributes attrs = File.GetAttributes(file);
-                    if ((attrs & FileAttributes.ReadOnly) != 0)
+                    FileAttributes attrs = File.GetAttributes(entry);
+                    if ((attrs & mask) != 0)
                     {
-                        File.SetAttributes(file, attrs & ~FileAttributes.ReadOnly);
+                        File.SetAttributes(entry, attrs & ~mask);
                     }
                 }
                 catch
                 {
                 }
+            }
+
+            try
+            {
+                FileAttributes rootAttrs = File.GetAttributes(dirPath);
+                if ((rootAttrs & mask) != 0)
+                {
+                    File.SetAttributes(dirPath, rootAttrs & ~mask);
+                }
+            }
+            catch
+            {
             }
         }
 
